@@ -1,0 +1,611 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Admin — Screen Share</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg:      #0d0d0d;
+      --surface: #161616;
+      --border:  #2a2a2a;
+      --text:    #e0e0e0;
+      --muted:   #666;
+      --accent:  #3b82f6;
+      --green:   #22c55e;
+      --yellow:  #f59e0b;
+      --red:     #ef4444;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, sans-serif;
+      font-size: 14px;
+      min-height: 100vh;
+    }
+
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 16px 24px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    header h1 {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+
+    header .view-link {
+      margin-left: auto;
+      color: var(--accent);
+      text-decoration: none;
+      font-size: 13px;
+      padding: 5px 12px;
+      border: 1px solid var(--accent);
+      border-radius: 6px;
+      transition: background 0.15s;
+    }
+    header .view-link:hover { background: rgba(59,130,246,0.15); }
+
+    main {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 24px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+
+    .section-title {
+      padding: 12px 18px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .section-body { padding: 18px; }
+
+    /* ── Streaming status ── */
+    .status-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    #live-dot {
+      width: 10px; height: 10px;
+      border-radius: 50%;
+      background: var(--yellow);
+      flex-shrink: 0;
+    }
+    #live-dot.live  { background: var(--green); }
+    #live-dot.live  { animation: none; }
+    #live-dot:not(.live) { animation: blink 1.2s infinite; }
+    @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0.3} }
+
+    #live-label { font-weight: 600; font-size: 15px; }
+
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 20px;
+      background: rgba(255,255,255,0.08);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.gpu { color: #a78bfa; border-color: #7c3aed44; background: #7c3aed18; }
+
+    .meta-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .meta-card {
+      background: #1a1a1a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .meta-card .label { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+    .meta-card .value { font-size: 20px; font-weight: 600; }
+    .meta-card .value.small { font-size: 13px; word-break: break-all; }
+
+    .link-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: #111;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .link-box #tunnel-url {
+      flex: 1;
+      font-size: 13px;
+      color: var(--accent);
+      word-break: break-all;
+      font-family: monospace;
+    }
+    .link-box #tunnel-url.pending { color: var(--muted); font-style: italic; }
+
+    .btn {
+      background: rgba(255,255,255,0.07);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 6px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 12px;
+      white-space: nowrap;
+      transition: background 0.15s;
+    }
+    .btn:hover { background: rgba(255,255,255,0.14); }
+    .btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
+    .btn.primary:hover { background: #2563eb; }
+
+    .lan-link { font-size: 12px; color: var(--muted); }
+    .lan-link a { color: var(--accent); text-decoration: none; }
+
+    /* ── Monitors ── */
+    .monitor-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+      gap: 10px;
+    }
+    .monitor-card {
+      background: #1a1a1a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+      position: relative;
+    }
+    .monitor-card:hover { border-color: #444; }
+    .monitor-card.selected {
+      border-color: var(--accent);
+      background: rgba(59,130,246,0.08);
+    }
+    .monitor-card .mon-name { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
+    .monitor-card .mon-res  { font-size: 12px; color: var(--muted); }
+    .monitor-card .mon-pos  { font-size: 11px; color: #444; margin-top: 4px; }
+    .monitor-card .primary-badge {
+      position: absolute;
+      top: 8px; right: 8px;
+      font-size: 9px;
+      padding: 2px 6px;
+      background: var(--accent);
+      color: #fff;
+      border-radius: 10px;
+    }
+    .monitor-note {
+      margin-top: 12px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    /* ── Audio ── */
+    .field-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .field-row label { font-size: 12px; color: var(--muted); min-width: 80px; }
+    select {
+      flex: 1;
+      background: #111;
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 7px 10px;
+      border-radius: 6px;
+      font-size: 13px;
+    }
+    select:focus { outline: 2px solid var(--accent); }
+
+    .apps-list { display: flex; flex-direction: column; gap: 6px; }
+    .app-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: #1a1a1a;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 12px;
+    }
+    .app-row .app-name { font-size: 13px; }
+    .app-row .app-id   { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+    .toggle {
+      position: relative;
+      width: 38px; height: 20px;
+      flex-shrink: 0;
+    }
+    .toggle input { opacity: 0; width: 0; height: 0; }
+    .toggle .slider {
+      position: absolute;
+      inset: 0;
+      background: #333;
+      border-radius: 20px;
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+    .toggle .slider::before {
+      content: '';
+      position: absolute;
+      width: 14px; height: 14px;
+      border-radius: 50%;
+      background: #fff;
+      top: 3px; left: 3px;
+      transition: transform 0.2s;
+    }
+    .toggle input:checked + .slider { background: var(--red); }
+    .toggle input:checked + .slider::before { transform: translateX(18px); }
+
+    .empty-msg { font-size: 13px; color: var(--muted); padding: 8px 0; }
+
+    .apply-row {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 18px;
+    }
+
+    #toast {
+      position: fixed;
+      bottom: 24px; left: 50%;
+      transform: translateX(-50%) translateY(20px);
+      background: #1e293b;
+      color: var(--text);
+      padding: 10px 20px;
+      border-radius: 8px;
+      font-size: 13px;
+      border: 1px solid #334155;
+      opacity: 0;
+      transition: opacity 0.25s, transform 0.25s;
+      pointer-events: none;
+      z-index: 1000;
+    }
+    #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  </style>
+</head>
+<body>
+
+<header>
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2">
+    <rect x="2" y="3" width="20" height="14" rx="2"/>
+    <path d="M8 21h8M12 17v4"/>
+  </svg>
+  <h1>Screen Share — Admin</h1>
+  <a href="/view" class="view-link" target="_blank">Abrir viewer</a>
+</header>
+
+<main>
+
+  <!-- ── Transmissão ── -->
+  <section>
+    <div class="section-title">Transmissão</div>
+    <div class="section-body">
+      <div class="status-row">
+        <div id="live-dot"></div>
+        <span id="live-label">Aguardando</span>
+        <span id="encoder-badge" class="badge">—</span>
+      </div>
+      <div class="meta-grid">
+        <div class="meta-card">
+          <div class="label">Viewers ativos</div>
+          <div class="value" id="viewers-count">—</div>
+        </div>
+        <div class="meta-card">
+          <div class="label">Monitor ativo</div>
+          <div class="value small" id="status-monitor">—</div>
+        </div>
+      </div>
+
+      <div class="link-box">
+        <span id="tunnel-url" class="pending">Aguardando tunnel...</span>
+        <button class="btn" onclick="copyTunnel()">Copiar</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;">
+        <button class="btn" id="btn-new-tunnel" onclick="restartTunnel()">Novo link</button>
+        <span id="tunnel-status" style="font-size:12px;color:var(--muted)"></span>
+      </div>
+      <div class="lan-link">Rede local: <a id="lan-url" href="#" target="_blank">—</a></div>
+    </div>
+  </section>
+
+  <!-- ── Monitor ── -->
+  <section>
+    <div class="section-title">Monitor</div>
+    <div class="section-body">
+      <div class="monitor-grid" id="monitor-grid">
+        <div class="empty-msg">Carregando monitores...</div>
+      </div>
+      <div class="monitor-note">* Mudanças de monitor aplicam no próximo início de transmissão.</div>
+    </div>
+  </section>
+
+  <!-- ── Áudio ── -->
+  <section>
+    <div class="section-title">Áudio</div>
+    <div class="section-body">
+      <div class="field-row">
+        <label>Sink padrão</label>
+        <select id="sink-select" onchange="onSinkChange()">
+          <option value="">Carregando...</option>
+        </select>
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:14px;">
+        Apps bloqueados são direcionados ao hardware (não capturados):
+      </div>
+      <div class="apps-list" id="apps-list">
+        <div class="empty-msg">Carregando apps...</div>
+      </div>
+      <div class="apply-row">
+        <button class="btn primary" onclick="applyConfig()">Aplicar configurações</button>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<div id="toast"></div>
+
+<script>
+'use strict';
+
+// ── State ────────────────────────────────────────────────────────────────────
+let selectedMonitor = null;
+let selectedSink    = '';
+let blockedApps     = new Set();
+let currentApps     = [];
+
+// ── Toast helper ─────────────────────────────────────────────────────────────
+let toastTimer;
+function toast(msg, duration = 2500) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), duration);
+}
+
+// ── Copy ─────────────────────────────────────────────────────────────────────
+function copyTunnel() {
+  const el = document.getElementById('tunnel-url');
+  if (el.classList.contains('pending')) return;
+  navigator.clipboard.writeText(el.textContent).then(() => toast('Link copiado!'));
+}
+
+// ── Tunnel restart ────────────────────────────────────────────────────────────
+async function restartTunnel() {
+  const btn = document.getElementById('btn-new-tunnel');
+  const st  = document.getElementById('tunnel-status');
+  btn.disabled = true;
+  st.textContent = 'Reiniciando tunnel...';
+  try {
+    const r = await fetch('/api/tunnel/restart', { method: 'POST' });
+    if (r.ok) {
+      st.textContent = 'Aguardando novo URL...';
+      document.getElementById('tunnel-url').textContent = 'Aguardando tunnel...';
+      document.getElementById('tunnel-url').classList.add('pending');
+    }
+  } catch (e) {
+    st.textContent = 'Erro ao reiniciar tunnel';
+  }
+  btn.disabled = false;
+}
+
+// ── Status polling ────────────────────────────────────────────────────────────
+async function refreshStatus() {
+  try {
+    const r = await fetch('/api/status');
+    if (!r.ok) return;
+    const d = await r.json();
+
+    // Live indicator
+    const dot   = document.getElementById('live-dot');
+    const label = document.getElementById('live-label');
+    if (d.streaming) {
+      dot.classList.add('live');
+      label.textContent = 'Ao vivo';
+    } else {
+      dot.classList.remove('live');
+      label.textContent = 'Aguardando';
+    }
+
+    // Encoder badge
+    const badge = document.getElementById('encoder-badge');
+    badge.textContent = d.encoder || '—';
+    badge.className   = 'badge' + (d.encoder && d.encoder.includes('GPU') ? ' gpu' : '');
+
+    // Viewers
+    document.getElementById('viewers-count').textContent = d.viewers ?? 0;
+
+    // Monitor name
+    document.getElementById('status-monitor').textContent = d.monitor || '—';
+
+    // Tunnel
+    const urlEl = document.getElementById('tunnel-url');
+    const stEl  = document.getElementById('tunnel-status');
+    if (d.tunnel_ready && d.tunnel_url) {
+      urlEl.textContent = d.tunnel_url + '/view';
+      urlEl.classList.remove('pending');
+      stEl.textContent = '';
+    } else if (!urlEl.textContent.includes('trycloudflare')) {
+      urlEl.textContent = 'Aguardando tunnel...';
+      urlEl.classList.add('pending');
+    }
+
+    // LAN
+    if (d.local_url) {
+      const lanA = document.getElementById('lan-url');
+      lanA.href = d.local_url + '/view';
+      lanA.textContent = d.local_url + '/view';
+    }
+
+    // Blocked apps sync
+    if (d.blocked_apps) {
+      // update only on first load or when we haven't interacted yet
+    }
+  } catch (e) {}
+}
+
+// ── Monitors ──────────────────────────────────────────────────────────────────
+async function loadMonitors() {
+  try {
+    const r = await fetch('/api/monitors');
+    if (!r.ok) return;
+    const monitors = await r.json();
+    const grid = document.getElementById('monitor-grid');
+    grid.innerHTML = '';
+
+    if (!monitors || monitors.length === 0) {
+      grid.innerHTML = '<div class="empty-msg">Nenhum monitor detectado.</div>';
+      return;
+    }
+
+    monitors.forEach(mon => {
+      const card = document.createElement('div');
+      card.className = 'monitor-card' + (mon.active ? ' selected' : '');
+      card.dataset.name = mon.name;
+      card.innerHTML = `
+        ${mon.primary ? '<span class="primary-badge">primário</span>' : ''}
+        <div class="mon-name">${escHtml(mon.name)}</div>
+        <div class="mon-res">${mon.width} × ${mon.height}</div>
+        <div class="mon-pos">offset ${mon.x}, ${mon.y}</div>
+      `;
+      card.addEventListener('click', () => selectMonitor(mon, card));
+      if (mon.active) selectedMonitor = mon.name;
+      grid.appendChild(card);
+    });
+  } catch (e) {}
+}
+
+function selectMonitor(mon, card) {
+  document.querySelectorAll('.monitor-card').forEach(c => c.classList.remove('selected'));
+  card.classList.add('selected');
+  selectedMonitor = mon.name;
+  document.getElementById('status-monitor').textContent = mon.name;
+}
+
+// ── Audio sinks ───────────────────────────────────────────────────────────────
+async function loadSinks() {
+  try {
+    const r = await fetch('/api/audio/sinks');
+    if (!r.ok) return;
+    const sinks = await r.json();
+    const sel = document.getElementById('sink-select');
+    sel.innerHTML = '';
+    sinks.forEach(s => {
+      const opt = document.createElement('option');
+      opt.value = s.name;
+      opt.textContent = s.description || s.name;
+      if (s.active) { opt.selected = true; selectedSink = s.name; }
+      sel.appendChild(opt);
+    });
+  } catch (e) {}
+}
+
+function onSinkChange() {
+  selectedSink = document.getElementById('sink-select').value;
+}
+
+// ── Audio apps ────────────────────────────────────────────────────────────────
+async function loadApps() {
+  try {
+    const r = await fetch('/api/audio/apps');
+    if (!r.ok) return;
+    const apps = await r.json();
+    currentApps = apps || [];
+    const list = document.getElementById('apps-list');
+    list.innerHTML = '';
+
+    if (currentApps.length === 0) {
+      list.innerHTML = '<div class="empty-msg">Nenhum app com áudio ativo.</div>';
+      return;
+    }
+
+    currentApps.forEach(app => {
+      if (app.blocked) blockedApps.add(app.name);
+      const row = document.createElement('div');
+      row.className = 'app-row';
+      const checked = app.blocked ? 'checked' : '';
+      row.innerHTML = `
+        <div>
+          <div class="app-name">${escHtml(app.name)}</div>
+          <div class="app-id">input #${escHtml(app.input_id)}</div>
+        </div>
+        <label class="toggle" title="Bloqueado = não capturado">
+          <input type="checkbox" ${checked} data-app="${escHtml(app.name)}" onchange="onAppToggle(this)">
+          <span class="slider"></span>
+        </label>
+      `;
+      list.appendChild(row);
+    });
+  } catch (e) {}
+}
+
+function onAppToggle(checkbox) {
+  const name = checkbox.dataset.app;
+  if (checkbox.checked) blockedApps.add(name);
+  else blockedApps.delete(name);
+}
+
+// ── Apply config ──────────────────────────────────────────────────────────────
+async function applyConfig() {
+  const body = {};
+  if (selectedMonitor) body.monitor    = selectedMonitor;
+  if (selectedSink)    body.audio_sink = selectedSink;
+  body.blocked_apps = [...blockedApps];
+
+  try {
+    const r = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (r.ok) toast('Configurações salvas!');
+    else      toast('Erro ao salvar configurações');
+  } catch (e) {
+    toast('Erro ao salvar configurações');
+  }
+}
+
+// ── Utilities ─────────────────────────────────────────────────────────────────
+function escHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+// ── Init ──────────────────────────────────────────────────────────────────────
+async function init() {
+  await Promise.all([refreshStatus(), loadMonitors(), loadSinks(), loadApps()]);
+}
+
+init();
+// Poll status every 3s
+setInterval(refreshStatus, 3000);
+// Refresh apps every 5s
+setInterval(loadApps, 5000);
+</script>
+</body>
+</html>

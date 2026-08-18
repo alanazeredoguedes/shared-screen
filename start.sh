@@ -26,8 +26,8 @@ echo "╚═══════════════════════�
 #   1. Grava o sink de hardware ANTES de criar qualquer sink virtual
 #   2. Cria ScreenShareCapture (null sink) e define como padrão do sistema
 #   3. Loopback: ScreenShareCapture.monitor → hardware (usuário ouve tudo normalmente)
-#   4. O audioRouter no binário move o Discord direto pro hardware (não capturado)
-#   5. ffmpeg captura ScreenShareCapture.monitor — sem eco do Discord
+#   4. O audioRouter no binário move apps bloqueados direto pro hardware (não capturados)
+#   5. ffmpeg captura ScreenShareCapture.monitor — sem eco dos apps bloqueados
 HARDWARE_SINK=""
 CAPTURE_SINK_ID=""
 CAPTURE_LOOPBACK_ID=""
@@ -50,14 +50,15 @@ if command -v pactl &>/dev/null; then
       pactl set-default-sink ScreenShareCapture 2>/dev/null || true
 
       echo ""
-      echo "  [✓] Áudio configurado — eco do Discord eliminado"
+      echo "  [✓] Áudio configurado — eco de apps bloqueados eliminado"
       echo "      Capturando: ScreenShareCapture.monitor"
-      echo "      Discord será redirecionado para: $HARDWARE_SINK"
+      echo "      Apps bloqueados serão redirecionados para: $HARDWARE_SINK"
     fi
   fi
 fi
 
 # ── Servidor ──────────────────────────────────────────────────────────────────
+# O binário gerencia o tunnel cloudflared automaticamente.
 "$SCRIPT_DIR/shared-screen" -port "$PORT" > /tmp/shared-screen.log 2>&1 &
 SERVER_PID=$!
 
@@ -69,37 +70,17 @@ for i in $(seq 1 10); do
   fi
 done
 
+IP=$(hostname -I | awk '{print $1}')
 echo "  [✓] Servidor rodando na porta $PORT"
 echo ""
-
-# ── Túnel Cloudflare ──────────────────────────────────────────────────────────
-if command -v cloudflared &>/dev/null; then
-  echo "  Gerando link público... (aguarde ~10 segundos)"
-  echo ""
-
-  cloudflared tunnel --url "http://localhost:${PORT}" --no-autoupdate 2>&1 | \
-  while IFS= read -r line; do
-    if echo "$line" | grep -qo 'https://[a-z0-9-]*\.trycloudflare\.com'; then
-      URL=$(echo "$line" | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com')
-      echo "  ┌──────────────────────────────────────────────────────────────┐"
-      echo "  │  Envie este link para seu amigo:                             │"
-      echo "  │                                                              │"
-      printf  "  │  %-61s│\n" "$URL"
-      echo "  │                                                              │"
-      echo "  └──────────────────────────────────────────────────────────────┘"
-      echo ""
-      echo "  [✓] Túnel ativo — Ctrl+C para parar"
-    elif echo "$line" | grep -qE "ERR|error" && ! echo "$line" | grep -qE "ICMP|ping|GID|Group"; then
-      echo "  [!] $line"
-    fi
-  done &
-  TUNNEL_PID=$!
-else
-  echo "  [!] cloudflared não encontrado."
-  IP=$(hostname -I | awk '{print $1}')
-  echo "  Acesso local:  http://${IP}:${PORT}"
-fi
-
+echo "  ─── Admin ────────────────────────────────────────────────────"
+echo "  http://${IP}:${PORT}"
+echo ""
+echo "  ─── Viewer (link a compartilhar na rede local) ───────────────"
+echo "  http://${IP}:${PORT}/view"
+echo ""
+echo "  O tunnel Cloudflare é gerenciado pelo binário."
+echo "  Acesse o Admin para ver o link público gerado."
 echo ""
 
 # ── Cleanup ───────────────────────────────────────────────────────────────────
@@ -107,7 +88,6 @@ cleanup() {
   echo ""
   echo "  Encerrando..."
   kill "$SERVER_PID" 2>/dev/null || true
-  [ -n "$TUNNEL_PID" ] && kill "$TUNNEL_PID" 2>/dev/null || true
   # Restaura o sink padrão antes de remover os módulos
   [ -n "$HARDWARE_SINK" ]        && pactl set-default-sink "$HARDWARE_SINK"     2>/dev/null || true
   [ -n "$CAPTURE_LOOPBACK_ID" ] && pactl unload-module "$CAPTURE_LOOPBACK_ID" 2>/dev/null || true
