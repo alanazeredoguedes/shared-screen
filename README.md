@@ -1,4 +1,4 @@
-# screen-share
+# shared-screen
 
 Compartilhamento de tela P2P para Linux. Quem compartilha roda um binário; quem assiste abre um link no browser — sem instalar nada, sem conta, sem servidor pago.
 
@@ -25,7 +25,19 @@ A conexão passa pela sua rede local (Wi-Fi/LAN) ou por um **túnel Cloudflare g
 
 ### Isolamento de áudio do Discord
 
-Se você estiver em uma chamada de voz no Discord enquanto compartilha a tela, o script cria automaticamente um sink virtual no PulseAudio para isolar o áudio do Discord. Isso impede que o viewer ouça o próprio áudio de volta como eco. Você continua ouvindo o Discord normalmente via loopback.
+Se você estiver em uma chamada de voz no Discord enquanto compartilha a tela, o `start.sh` configura automaticamente o roteamento de áudio no PulseAudio:
+
+```
+Browser, YouTube, etc. ─→ ScreenShareCapture (null sink) ─→ ffmpeg captura
+                                    │
+                                 loopback
+                                    ↓
+Discord ────────────────────→ Hardware sink (fone de ouvido)
+```
+
+- O sink `ScreenShareCapture` se torna o padrão do sistema — novos apps (incluindo o browser) vão para ele automaticamente.
+- O áudio do Discord é movido diretamente para o sink de hardware, passando do fone de ouvido mas **sem aparecer no monitor capturado pelo ffmpeg**.
+- Resultado: o viewer ouve o áudio do sistema (YouTube, etc.) sem nenhum eco da sua voz no Discord.
 
 ## Recursos
 
@@ -42,7 +54,8 @@ Se você estiver em uma chamada de voz no Discord enquanto compartilha a tela, o
 **Para compartilhar (Linux):**
 
 - Go 1.21+
-- ffmpeg com suporte a `x11grab` (para captura de tela) e `pulse` (para áudio)
+- ffmpeg com suporte a `x11grab` (captura de tela) e `pulse` (áudio)
+- PulseAudio ou PipeWire com camada de compatibilidade PulseAudio
 - `cloudflared` — apenas para acesso via internet (opcional para LAN)
 
 **Para assistir:**
@@ -66,9 +79,9 @@ Para instalar o Go: https://go.dev/doc/install
 ## Instalação
 
 ```bash
-git clone https://github.com/seu-usuario/screen-share
-cd screen-share
-go build -o screen-share .
+git clone https://github.com/alanazeredoguedes/shared-screen
+cd shared-screen
+go build -o shared-screen .
 ```
 
 ## Uso
@@ -81,17 +94,19 @@ go build -o screen-share .
 
 O script:
 1. Compila o binário se necessário
-2. Cria o isolamento de áudio do Discord
+2. Configura o roteamento de áudio (isola Discord automaticamente)
 3. Sobe o servidor
 4. Gera um link público via Cloudflare Tunnel e exibe no terminal
 
-Envie o link gerado para quem vai assistir. Pressione `Ctrl+C` para encerrar tudo.
+Envie o link gerado para quem vai assistir. Pressione `Ctrl+C` para encerrar tudo e restaurar o áudio ao estado original.
+
+> **Dica:** abra o browser com o conteúdo que quer compartilhar **após** rodar `start.sh`, para garantir que ele use o sink de captura correto.
 
 ### Modo manual
 
 ```bash
 # Sobe só o servidor
-./screen-share
+./shared-screen
 
 # Em outro terminal, gera o link público
 cloudflared tunnel --url http://localhost:7070
@@ -116,11 +131,11 @@ URL: http://192.168.1.x:7070
 ## Estrutura do projeto
 
 ```
-screen-share/
-├── main.go        # Servidor HTTP/WS, captura ffmpeg, broadcaster, isolamento Discord
+shared-screen/
+├── main.go        # Servidor HTTP/WS, captura ffmpeg, broadcaster, roteamento de áudio
 ├── h264reader.go  # Leitor de NAL units H264 Annex-B (implementação própria)
 ├── viewer.html    # Interface do viewer (embarcada no binário via go:embed)
-├── start.sh       # Script de inicialização com túnel Cloudflare integrado
+├── start.sh       # Script de inicialização com túnel Cloudflare e isolamento de áudio
 ├── go.mod
 └── go.sum
 ```
@@ -130,13 +145,12 @@ screen-share/
 | Componente | Tecnologia |
 |---|---|
 | Backend | Go + gorilla/websocket |
-| WebRTC / P2P | — (WebSocket direto, sem WebRTC) |
 | Captura de vídeo | ffmpeg x11grab → H264 |
 | Captura de áudio | ffmpeg PulseAudio → PCM s16le |
+| Isolamento Discord | PulseAudio null sink + roteamento dinâmico |
 | Decoder no browser | WebCodecs API |
 | Áudio no browser | Web Audio API |
 | Túnel internet | Cloudflare Tunnel (gratuito, sem conta) |
-| STUN | — (não necessário, sem WebRTC) |
 
 ## Licença
 

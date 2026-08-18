@@ -104,7 +104,7 @@ func main() {
 
 	// Automatically move Discord sink-inputs to the isolated sink (created by
 	// start.sh) so its audio is not captured and re-transmitted to viewers.
-	go discordIsolator(context.Background())
+	go audioRouter(context.Background())
 
 	// Single ffmpeg process, started on first viewer, stopped on last disconnect.
 	var (
@@ -281,7 +281,13 @@ func runAudioCapture(ctx context.Context, bc *broadcaster) {
 	}
 }
 
+// audioMonitorSource returns ScreenShareCapture.monitor when start.sh created
+// that dedicated sink; otherwise falls back to the default sink monitor.
 func audioMonitorSource() string {
+	out, _ := exec.Command("pactl", "list", "short", "sinks").Output()
+	if strings.Contains(string(out), "ScreenShareCapture") {
+		return "ScreenShareCapture.monitor"
+	}
 	out, err := exec.Command("pactl", "get-default-sink").Output()
 	if err != nil {
 		return "default.monitor"
@@ -289,13 +295,13 @@ func audioMonitorSource() string {
 	return strings.TrimSpace(string(out)) + ".monitor"
 }
 
-// discordIsolator periodically scans PulseAudio sink-inputs and moves any that
-// belong to Discord to the DiscordIsolated sink (created by start.sh).
-// This prevents the viewer from hearing the friend's own voice echoed back.
-// Keeps running even if the sink doesn't exist yet — it will start working
-// as soon as start.sh creates it.
-func discordIsolator(ctx context.Context) {
-	log.Println("[audio] Discord isolator iniciado")
+// audioRouter periodically routes sink-inputs so that:
+//   - Discord goes to the real hardware sink (not captured)
+//   - Every other app with an application identity goes to ScreenShareCapture
+//
+// Streams without application identity (loopback modules, etc.) are left alone.
+func audioRouter(ctx context.Context) {
+	log.Println("[audio] Router iniciado")
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -303,18 +309,15 @@ func discordIsolator(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			moveDiscordSinkInputs()
+			routeSinkInputs()
 		}
 	}
 }
 
-// discordProcessNames matches any sink-input that belongs to the Discord app.
-// Discord on Linux can appear under several names depending on install method.
 var discordProcessNames = []string{"discord", "electron"}
 
 func isDiscordProperty(line string) bool {
 	lower := strings.ToLower(line)
-	// Only match property lines that identify the process/app, not arbitrary values
 	if !strings.Contains(line, "application.name") &&
 		!strings.Contains(line, "application.process.binary") &&
 		!strings.Contains(line, "application.process.id") {
@@ -328,20 +331,47 @@ func isDiscordProperty(line string) bool {
 	return false
 }
 
-func moveDiscordSinkInputs() {
-	// Resolve the DiscordIsolated sink index (numeric, e.g. "3")
-	sinksOut, _ := exec.Command("pactl", "list", "short", "sinks").Output()
-	discordSinkIdx := ""
-	for _, line := range strings.Split(string(sinksOut), "\n") {
-		if strings.Contains(line, "DiscordIsolated") {
-			if parts := strings.Fields(line); len(parts) > 0 {
-				discordSinkIdx = parts[0]
-			}
-			break
+// findHardwareSink returns the first non-null PulseAudio sink (the real output device).
+func findHardwareSink() string {
+	out, err := exec.Command("pactl", "list", "short", "sinks").Output()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 3 && !strings.Contains(f[2], "null") {
+			return f[1]
 		}
 	}
-	if discordSinkIdx == "" {
-		return // DiscordIsolated sink not active yet
+	return ""
+}
+
+// sinkIndexMap builds a numeric-index → sink-name map from pactl list short sinks.
+func sinkIndexMap() map[string]string {
+	m := make(map[string]string)
+	out, _ := exec.Command("pactl", "list", "short", "sinks").Output()
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 {
+			m[f[0]] = f[1]
+		}
+	}
+	return m
+}
+
+func routeSinkInputs() {
+	hwSink := findHardwareSink()
+	if hwSink == "" {
+		return
+	}
+
+	idxMap := sinkIndexMap()
+	captureExists := false
+	for _, name := range idxMap {
+		if name == "ScreenShareCapture" {
+			captureExists = true
+			break
+		}
 	}
 
 	out, err := exec.Command("pactl", "list", "sink-inputs").Output()
@@ -349,16 +379,23 @@ func moveDiscordSinkInputs() {
 		return
 	}
 
-	var (
-		inputID   string
-		sinkIdx   string
-		isDiscord bool
-	)
+	var inputID, currentIdx string
+	var isDiscord, hasAppIdent bool
 
 	flush := func() {
-		if inputID != "" && isDiscord && sinkIdx != discordSinkIdx {
-			if err := exec.Command("pactl", "move-sink-input", inputID, "DiscordIsolated").Run(); err == nil {
-				log.Printf("[audio] Discord isolado: sink-input #%s\n", inputID)
+		if inputID == "" || !hasAppIdent {
+			return
+		}
+		currentName := idxMap[currentIdx]
+		if isDiscord {
+			if currentName != hwSink {
+				if err := exec.Command("pactl", "move-sink-input", inputID, hwSink).Run(); err == nil {
+					log.Printf("[audio] Discord → %s (não capturado)\n", hwSink)
+				}
+			}
+		} else if captureExists && currentName != "ScreenShareCapture" {
+			if err := exec.Command("pactl", "move-sink-input", inputID, "ScreenShareCapture").Run(); err == nil {
+				log.Printf("[audio] App → ScreenShareCapture\n")
 			}
 		}
 	}
@@ -369,12 +406,15 @@ func moveDiscordSinkInputs() {
 		case strings.HasPrefix(t, "Sink Input #"):
 			flush()
 			inputID = strings.TrimPrefix(t, "Sink Input #")
-			sinkIdx, isDiscord = "", false
+			currentIdx, isDiscord, hasAppIdent = "", false, false
 		case strings.HasPrefix(t, "Sink:"):
 			if parts := strings.Fields(t); len(parts) >= 2 {
-				sinkIdx = parts[1]
+				currentIdx = parts[1]
 			}
 		default:
+			if strings.Contains(t, "application.name") || strings.Contains(t, "application.process.binary") {
+				hasAppIdent = true
+			}
 			if isDiscordProperty(t) {
 				isDiscord = true
 			}

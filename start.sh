@@ -7,9 +7,9 @@ PORT="${PORT:-7070}"
 export PATH="$HOME/.local/bin:/usr/local/go/bin:$PATH"
 
 # Compila se necessário
-if [ ! -f "$SCRIPT_DIR/screen-share" ]; then
+if [ ! -f "$SCRIPT_DIR/shared-screen" ]; then
   echo "[!] Binário não encontrado. Compilando..."
-  cd "$SCRIPT_DIR" && go build -o screen-share .
+  cd "$SCRIPT_DIR" && go build -o shared-screen .
 fi
 
 # Libera a porta se já estiver em uso
@@ -18,36 +18,47 @@ sleep 0.3
 
 echo ""
 echo "╔══════════════════════════════════════════════════════╗"
-echo "║                   Screen Share                      ║"
+echo "║                   Shared Screen                     ║"
 echo "╚══════════════════════════════════════════════════════╝"
 
-# ── Isolar áudio do Discord ───────────────────────────────────────────────────
-# Cria um sink virtual para onde o Discord é redirecionado automaticamente.
-# Um loopback garante que você ainda ouça o Discord normalmente.
-# O default.monitor (capturado pelo ffmpeg) fica sem o áudio do Discord.
-DISCORD_ISOLATE_ID=""
-DISCORD_LOOPBACK_ID=""
+# ── Roteamento de áudio ───────────────────────────────────────────────────────
+# Estratégia:
+#   1. Grava o sink de hardware ANTES de criar qualquer sink virtual
+#   2. Cria ScreenShareCapture (null sink) e define como padrão do sistema
+#   3. Loopback: ScreenShareCapture.monitor → hardware (usuário ouve tudo normalmente)
+#   4. O audioRouter no binário move o Discord direto pro hardware (não capturado)
+#   5. ffmpeg captura ScreenShareCapture.monitor — sem eco do Discord
+HARDWARE_SINK=""
+CAPTURE_SINK_ID=""
+CAPTURE_LOOPBACK_ID=""
 
 if command -v pactl &>/dev/null; then
-  DISCORD_ISOLATE_ID=$(pactl load-module module-null-sink \
-    sink_name=DiscordIsolated \
-    'sink_properties=device.description=Discord\ Isolado' 2>/dev/null || true)
+  HARDWARE_SINK=$(pactl get-default-sink 2>/dev/null || true)
 
-  if [ -n "$DISCORD_ISOLATE_ID" ]; then
-    DISCORD_LOOPBACK_ID=$(pactl load-module module-loopback \
-      source=DiscordIsolated.monitor \
-      latency_msec=20 2>/dev/null || true)
-    echo ""
-    echo "  [✓] Discord isolado — eco eliminado automaticamente"
-    echo "      (Apps detectados como Discord/Electron serão redirecionados)"
-  else
-    echo ""
-    echo "  [!] Não foi possível criar sink de isolamento do Discord"
+  if [ -n "$HARDWARE_SINK" ] && [ "$HARDWARE_SINK" != "ScreenShareCapture" ]; then
+    CAPTURE_SINK_ID=$(pactl load-module module-null-sink \
+      sink_name=ScreenShareCapture \
+      'sink_properties=device.description=Shared\ Screen\ Capture' 2>/dev/null || true)
+
+    if [ -n "$CAPTURE_SINK_ID" ]; then
+      CAPTURE_LOOPBACK_ID=$(pactl load-module module-loopback \
+        source=ScreenShareCapture.monitor \
+        sink="$HARDWARE_SINK" \
+        latency_msec=20 2>/dev/null || true)
+
+      # Torna ScreenShareCapture o sink padrão — novos apps (browser, etc.) vão pra cá
+      pactl set-default-sink ScreenShareCapture 2>/dev/null || true
+
+      echo ""
+      echo "  [✓] Áudio configurado — eco do Discord eliminado"
+      echo "      Capturando: ScreenShareCapture.monitor"
+      echo "      Discord será redirecionado para: $HARDWARE_SINK"
+    fi
   fi
 fi
 
 # ── Servidor ──────────────────────────────────────────────────────────────────
-"$SCRIPT_DIR/screen-share" -port "$PORT" > /tmp/screen-share.log 2>&1 &
+"$SCRIPT_DIR/shared-screen" -port "$PORT" > /tmp/shared-screen.log 2>&1 &
 SERVER_PID=$!
 
 # Aguarda o servidor ficar pronto
@@ -96,10 +107,11 @@ cleanup() {
   echo ""
   echo "  Encerrando..."
   kill "$SERVER_PID" 2>/dev/null || true
-  [ -n "$TUNNEL_PID" ]           && kill "$TUNNEL_PID" 2>/dev/null || true
-  # Remover o loopback antes do sink para o PA mover o Discord de volta sozinho
-  [ -n "$DISCORD_LOOPBACK_ID" ]  && pactl unload-module "$DISCORD_LOOPBACK_ID" 2>/dev/null || true
-  [ -n "$DISCORD_ISOLATE_ID" ]   && pactl unload-module "$DISCORD_ISOLATE_ID"  2>/dev/null || true
+  [ -n "$TUNNEL_PID" ] && kill "$TUNNEL_PID" 2>/dev/null || true
+  # Restaura o sink padrão antes de remover os módulos
+  [ -n "$HARDWARE_SINK" ]        && pactl set-default-sink "$HARDWARE_SINK"     2>/dev/null || true
+  [ -n "$CAPTURE_LOOPBACK_ID" ] && pactl unload-module "$CAPTURE_LOOPBACK_ID" 2>/dev/null || true
+  [ -n "$CAPTURE_SINK_ID" ]     && pactl unload-module "$CAPTURE_SINK_ID"     2>/dev/null || true
   exit 0
 }
 trap cleanup INT TERM
