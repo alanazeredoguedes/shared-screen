@@ -373,32 +373,48 @@ func sinkIndexMap() map[string]string {
 	return m
 }
 
+func runCmd(env []string, name string, args ...string) string {
+	cmd := exec.Command(name, args...)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Sprintf("ERRO (%v): %s", err, strings.TrimSpace(string(out)))
+	}
+	if len(out) == 0 {
+		return "(sem output)"
+	}
+	return string(out)
+}
+
 func audioDebugState() string {
 	var b strings.Builder
+	cenv := append(os.Environ(), "LANG=C", "LC_ALL=C")
 
-	sinksRaw, _ := exec.Command("pactl", "list", "short", "sinks").Output()
-	b.WriteString("=== SINKS ===\n")
-	b.WriteString(string(sinksRaw))
+	b.WriteString("=== pactl info ===\n")
+	b.WriteString(runCmd(cenv, "pactl", "info"))
 
-	b.WriteString("\n=== DEFAULT SINK ===\n")
-	def, _ := exec.Command("pactl", "get-default-sink").Output()
-	b.WriteString(strings.TrimSpace(string(def)) + "\n")
+	b.WriteString("\n\n=== SINKS (pactl list short sinks) ===\n")
+	b.WriteString(runCmd(cenv, "pactl", "list", "short", "sinks"))
 
-	b.WriteString("\n=== HARDWARE SINK (detectado) ===\n")
-	b.WriteString(findHardwareSink() + "\n")
+	b.WriteString("\n\n=== DEFAULT SINK ===\n")
+	b.WriteString(runCmd(cenv, "pactl", "get-default-sink"))
 
-	b.WriteString("\n=== AUDIO CAPTURE SOURCE ===\n")
-	b.WriteString(audioMonitorSource() + "\n")
+	b.WriteString("\n\n=== HARDWARE SINK (detectado pelo binario) ===\n")
+	b.WriteString(findHardwareSink())
 
-	b.WriteString("\n=== SINK-INPUTS (pactl short) ===\n")
-	inputsShort, _ := exec.Command("pactl", "list", "short", "sink-inputs").Output()
-	b.WriteString(string(inputsShort))
+	b.WriteString("\n\n=== AUDIO CAPTURE SOURCE ===\n")
+	b.WriteString(audioMonitorSource())
 
-	b.WriteString("\n=== SINK-INPUTS (detalhado) ===\n")
-	cmd := exec.Command("pactl", "list", "sink-inputs")
-	cmd.Env = append(os.Environ(), "LANG=C", "LC_ALL=C")
-	inputsLong, _ := cmd.Output()
-	b.WriteString(string(inputsLong))
+	b.WriteString("\n\n=== SINK-INPUTS (pactl list short sink-inputs) ===\n")
+	b.WriteString(runCmd(cenv, "pactl", "list", "short", "sink-inputs"))
+
+	b.WriteString("\n\n=== SINK-INPUTS (detalhado) ===\n")
+	b.WriteString(runCmd(cenv, "pactl", "list", "sink-inputs"))
+
+	b.WriteString("\n\n=== SOURCES (pactl list short sources) ===\n")
+	b.WriteString(runCmd(cenv, "pactl", "list", "short", "sources"))
 
 	return b.String()
 }
