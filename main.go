@@ -331,15 +331,18 @@ func isDiscordProperty(line string) bool {
 	return false
 }
 
-// findHardwareSink returns the first non-null PulseAudio sink (the real output device).
+// findHardwareSink returns the first sink that is not one of our virtual sinks.
+// We check by name because PipeWire reports all sinks with driver "PipeWire",
+// making the driver column useless for distinguishing null sinks from hardware.
 func findHardwareSink() string {
 	out, err := exec.Command("pactl", "list", "short", "sinks").Output()
 	if err != nil {
 		return ""
 	}
+	virtual := map[string]bool{"ScreenShareCapture": true, "DiscordIsolated": true}
 	for _, line := range strings.Split(string(out), "\n") {
 		f := strings.Fields(line)
-		if len(f) >= 3 && !strings.Contains(f[2], "null") {
+		if len(f) >= 2 && !virtual[f[1]] {
 			return f[1]
 		}
 	}
@@ -374,7 +377,10 @@ func routeSinkInputs() {
 		}
 	}
 
-	out, err := exec.Command("pactl", "list", "sink-inputs").Output()
+	// Force C locale so pactl outputs English headers regardless of system language.
+	cmd := exec.Command("pactl", "list", "sink-inputs")
+	cmd.Env = append(os.Environ(), "LANG=C", "LC_ALL=C")
+	out, err := cmd.Output()
 	if err != nil {
 		return
 	}
