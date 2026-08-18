@@ -1,0 +1,451 @@
+package main
+
+import (
+	"context"
+	_ "embed"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+//go:embed viewer.html
+var viewerHTML []byte
+
+var upgrader = websocket.Upgrader{
+	CheckOrigin: func(r *http.Request) bool { return true },
+}
+
+// broadcaster fans out NAL units from one ffmpeg process to N viewers.
+type broadcaster struct {
+	mu   sync.RWMutex
+	subs map[chan []byte]struct{}
+}
+
+func newBroadcaster() *broadcaster {
+	return &broadcaster{subs: make(map[chan []byte]struct{})}
+}
+
+func (b *broadcaster) subscribe() chan []byte {
+	ch := make(chan []byte, 120) // 4s buffer at 30fps
+	b.mu.Lock()
+	b.subs[ch] = struct{}{}
+	b.mu.Unlock()
+	return ch
+}
+
+func (b *broadcaster) unsubscribe(ch chan []byte) {
+	b.mu.Lock()
+	delete(b.subs, ch)
+	b.mu.Unlock()
+}
+
+func (b *broadcaster) send(data []byte) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for ch := range b.subs {
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		select {
+		case ch <- cp:
+		default: // slow viewer: drop this frame
+		}
+	}
+}
+
+func (b *broadcaster) count() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.subs)
+}
+
+func main() {
+	display := os.Getenv("DISPLAY")
+	if display == "" {
+		display = ":0"
+	}
+
+	portFlag := flag.String("port", "7070", "porta HTTP do servidor")
+	flag.Parse()
+	port := *portFlag
+
+	ip := localIP()
+	enc := detectEncoder()
+
+	fmt.Println()
+	fmt.Println("╔══════════════════════════════════════════════════════╗")
+	fmt.Println("║                   Screen Share                      ║")
+	fmt.Println("╚══════════════════════════════════════════════════════╝")
+	fmt.Println()
+	fmt.Printf("  Display:  %s\n", display)
+	fmt.Printf("  Encoder:  %s\n", enc)
+	fmt.Println()
+	fmt.Println("  ─── Mesma rede (Wi-Fi / LAN) ────────────────────────")
+	fmt.Printf("  URL: http://%s:%s\n", ip, port)
+	fmt.Println()
+	fmt.Println("  ─── Internet (gratuito, via cloudflared) ───────────")
+	fmt.Println("  Em outro terminal rode:")
+	fmt.Printf("    cloudflared tunnel --url http://localhost:%s\n", port)
+	fmt.Println("  Envie a URL gerada para seu amigo")
+	fmt.Println()
+	fmt.Println("  Pressione Ctrl+C para parar")
+	fmt.Println()
+
+	bc := newBroadcaster()
+
+	// Automatically move Discord sink-inputs to the isolated sink (created by
+	// start.sh) so its audio is not captured and re-transmitted to viewers.
+	go discordIsolator(context.Background())
+
+	// Single ffmpeg process, started on first viewer, stopped on last disconnect.
+	var (
+		captureMu  sync.Mutex
+		captureCtx context.Context
+		captureStop context.CancelFunc
+	)
+
+	startCapture := func() {
+		captureMu.Lock()
+		defer captureMu.Unlock()
+		if captureCtx != nil {
+			return // already running
+		}
+		captureCtx, captureStop = context.WithCancel(context.Background())
+		go func() {
+			if err := runCapture(captureCtx, display, bc); err != nil && captureCtx.Err() == nil {
+				log.Println("[!] Capture:", err)
+			}
+			captureMu.Lock()
+			captureCtx = nil
+			captureStop = nil
+			captureMu.Unlock()
+		}()
+		go runAudioCapture(captureCtx, bc)
+	}
+
+	stopCapture := func() {
+		captureMu.Lock()
+		defer captureMu.Unlock()
+		if captureStop != nil {
+			captureStop()
+			captureCtx = nil
+			captureStop = nil
+		}
+	}
+
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write(viewerHTML)
+	})
+
+	http.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+
+		log.Printf("[+] Viewer: %s\n", r.RemoteAddr)
+		ch := bc.subscribe()
+		defer func() {
+			bc.unsubscribe(ch)
+			if bc.count() == 0 {
+				stopCapture()
+				log.Println("[~] Nenhum viewer — ffmpeg encerrado")
+			}
+			log.Printf("[-] Viewer: %s\n", r.RemoteAddr)
+		}()
+
+		startCapture()
+
+		// Detect viewer disconnecting
+		go func() {
+			ws.SetReadLimit(128)
+			for {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					bc.unsubscribe(ch)
+					return
+				}
+			}
+		}()
+
+		for nal := range ch {
+			if err := ws.WriteMessage(websocket.BinaryMessage, nal); err != nil {
+				return
+			}
+		}
+	})
+
+	log.Fatal(http.ListenAndServe(":"+port, nil))
+}
+
+// runCapture runs ffmpeg and fans out NAL units to bc until ctx is cancelled.
+func runCapture(ctx context.Context, display string, bc *broadcaster) error {
+	enc, args := buildFFmpegArgs(display)
+	log.Printf("[>] Capturando com %s\n", enc)
+
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	cmd.Stderr = os.Stderr
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	defer cmd.Wait()
+
+	reader := newNALReader(stdout)
+	count := 0
+
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		nal, err := reader.next()
+		if err != nil {
+			return err
+		}
+		if len(nal) == 0 {
+			continue
+		}
+		// Byte 0: message type — 0=video, 1=audio
+		typed := make([]byte, 1+len(nal))
+		typed[0] = 0
+		copy(typed[1:], nal)
+		bc.send(typed)
+		count++
+		if count <= 5 || count == 30 {
+			log.Printf("[>] NAL #%d type=%d size=%d\n", count, nal[0]&0x1F, len(nal))
+		}
+	}
+}
+
+// runAudioCapture streams PCM s16le stereo 44100Hz from the PulseAudio monitor
+// (system audio output) to all WebSocket viewers, prefixed with type byte 0x01.
+func runAudioCapture(ctx context.Context, bc *broadcaster) {
+	src := audioMonitorSource()
+	log.Printf("[audio] Capturando de: %s\n", src)
+
+	args := []string{
+		"-loglevel", "error",
+		"-f", "pulse",
+		"-i", src,
+		"-c:a", "pcm_s16le",
+		"-ar", "44100",
+		"-ac", "2",
+		"-f", "s16le",
+		"pipe:1",
+	}
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		log.Println("[audio] pipe:", err)
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		log.Println("[audio] ffmpeg start (sem áudio):", err)
+		return
+	}
+	defer cmd.Wait()
+
+	const chunkSize = 4096 // ~23ms @ 44100Hz s16le stereo
+	raw := make([]byte, chunkSize)
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		n, err := io.ReadFull(stdout, raw)
+		if n > 0 {
+			pkt := make([]byte, 1+n)
+			pkt[0] = 1 // audio type
+			copy(pkt[1:], raw[:n])
+			bc.send(pkt)
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Println("[audio] leitura encerrada:", err)
+			}
+			return
+		}
+	}
+}
+
+func audioMonitorSource() string {
+	out, err := exec.Command("pactl", "get-default-sink").Output()
+	if err != nil {
+		return "default.monitor"
+	}
+	return strings.TrimSpace(string(out)) + ".monitor"
+}
+
+// discordIsolator periodically scans PulseAudio sink-inputs and moves any that
+// belong to Discord to the DiscordIsolated sink (created by start.sh).
+// This prevents the viewer from hearing the friend's own voice echoed back.
+// Keeps running even if the sink doesn't exist yet — it will start working
+// as soon as start.sh creates it.
+func discordIsolator(ctx context.Context) {
+	log.Println("[audio] Discord isolator iniciado")
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			moveDiscordSinkInputs()
+		}
+	}
+}
+
+// discordProcessNames matches any sink-input that belongs to the Discord app.
+// Discord on Linux can appear under several names depending on install method.
+var discordProcessNames = []string{"discord", "electron"}
+
+func isDiscordProperty(line string) bool {
+	lower := strings.ToLower(line)
+	// Only match property lines that identify the process/app, not arbitrary values
+	if !strings.Contains(line, "application.name") &&
+		!strings.Contains(line, "application.process.binary") &&
+		!strings.Contains(line, "application.process.id") {
+		return false
+	}
+	for _, name := range discordProcessNames {
+		if strings.Contains(lower, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func moveDiscordSinkInputs() {
+	// Resolve the DiscordIsolated sink index (numeric, e.g. "3")
+	sinksOut, _ := exec.Command("pactl", "list", "short", "sinks").Output()
+	discordSinkIdx := ""
+	for _, line := range strings.Split(string(sinksOut), "\n") {
+		if strings.Contains(line, "DiscordIsolated") {
+			if parts := strings.Fields(line); len(parts) > 0 {
+				discordSinkIdx = parts[0]
+			}
+			break
+		}
+	}
+	if discordSinkIdx == "" {
+		return // DiscordIsolated sink not active yet
+	}
+
+	out, err := exec.Command("pactl", "list", "sink-inputs").Output()
+	if err != nil {
+		return
+	}
+
+	var (
+		inputID   string
+		sinkIdx   string
+		isDiscord bool
+	)
+
+	flush := func() {
+		if inputID != "" && isDiscord && sinkIdx != discordSinkIdx {
+			if err := exec.Command("pactl", "move-sink-input", inputID, "DiscordIsolated").Run(); err == nil {
+				log.Printf("[audio] Discord isolado: sink-input #%s\n", inputID)
+			}
+		}
+	}
+
+	for _, line := range strings.Split(string(out), "\n") {
+		t := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(t, "Sink Input #"):
+			flush()
+			inputID = strings.TrimPrefix(t, "Sink Input #")
+			sinkIdx, isDiscord = "", false
+		case strings.HasPrefix(t, "Sink:"):
+			if parts := strings.Fields(t); len(parts) >= 2 {
+				sinkIdx = parts[1]
+			}
+		default:
+			if isDiscordProperty(t) {
+				isDiscord = true
+			}
+		}
+	}
+	flush()
+}
+
+func buildFFmpegArgs(display string) (string, []string) {
+	input := []string{
+		"-loglevel", "warning",
+		"-f", "x11grab",
+		"-r", "30",
+		"-i", display,
+	}
+	output := []string{
+		"-vf", "scale=1920:1080",
+		"-pix_fmt", "yuv420p",
+		"-bf", "0",
+		"-g", "30", // keyframe a cada 1s
+		"-f", "h264",
+		"pipe:1",
+	}
+
+	if detectEncoder() == "h264_nvenc (GPU)" {
+		enc := []string{
+			"-c:v", "h264_nvenc",
+			"-preset", "p4",
+			"-rc", "cbr",
+			"-b:v", "2000k",
+			"-maxrate", "2500k",
+			"-profile:v", "baseline",
+		}
+		return "h264_nvenc (GPU)", concat(input, enc, output)
+	}
+
+	enc := []string{
+		"-c:v", "libx264",
+		"-preset", "ultrafast",
+		"-tune", "zerolatency",
+		"-profile:v", "baseline",
+		"-level", "3.1",
+		"-b:v", "2000k",
+	}
+	return "libx264 (CPU)", concat(input, enc, output)
+}
+
+func concat(slices ...[]string) []string {
+	var out []string
+	for _, s := range slices {
+		out = append(out, s...)
+	}
+	return out
+}
+
+func detectEncoder() string {
+	out, err := exec.Command("ffmpeg", "-hide_banner", "-encoders").Output()
+	if err != nil {
+		return "libx264 (CPU)"
+	}
+	if strings.Contains(string(out), "h264_nvenc") {
+		return "h264_nvenc (GPU)"
+	}
+	return "libx264 (CPU)"
+}
+
+func localIP() string {
+	conn, err := net.Dial("udp", "8.8.8.8:80")
+	if err != nil {
+		return "localhost"
+	}
+	defer conn.Close()
+	return conn.LocalAddr().(*net.UDPAddr).IP.String()
+}

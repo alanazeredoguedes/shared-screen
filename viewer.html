@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Screen Share</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #0d0d0d;
+      color: #e0e0e0;
+      font-family: system-ui, sans-serif;
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    canvas {
+      display: none;
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      cursor: default;
+    }
+
+    #status-bar {
+      position: fixed;
+      top: 0; left: 0; right: 0;
+      background: rgba(0,0,0,0.85);
+      backdrop-filter: blur(6px);
+      padding: 10px 20px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+      z-index: 100;
+      transition: opacity 0.4s;
+    }
+
+    #status-bar.hidden { opacity: 0; pointer-events: none; }
+
+    #dot {
+      width: 8px; height: 8px;
+      border-radius: 50%;
+      background: #f59e0b;
+      flex-shrink: 0;
+      animation: pulse 1s infinite;
+    }
+    #dot.ok   { background: #22c55e; animation: none; }
+    #dot.fail { background: #ef4444; animation: none; }
+
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.4} }
+
+    #status-text { flex: 1; }
+    #info { font-size: 11px; color: #888; }
+
+    button {
+      background: rgba(255,255,255,0.1);
+      border: 1px solid rgba(255,255,255,0.15);
+      color: #ccc;
+      padding: 4px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    button:hover { background: rgba(255,255,255,0.2); }
+
+    #vol-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: #aaa;
+    }
+    #vol-wrap span { min-width: 36px; text-align: right; }
+    input[type=range] {
+      -webkit-appearance: none;
+      width: 80px;
+      height: 4px;
+      border-radius: 2px;
+      background: rgba(255,255,255,0.2);
+      outline: none;
+      cursor: pointer;
+    }
+    input[type=range]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 13px; height: 13px;
+      border-radius: 50%;
+      background: #e0e0e0;
+    }
+
+    #waiting {
+      position: absolute;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+      color: #555;
+    }
+
+    #waiting svg { animation: spin 1.2s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    #waiting p { font-size: 15px; }
+    #waiting small { font-size: 12px; color: #444; }
+
+    #no-support {
+      display: none;
+      position: absolute;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      text-align: center;
+      padding: 40px;
+      color: #888;
+    }
+    #no-support h2 { color: #ef4444; margin-bottom: 12px; }
+    #no-support p { line-height: 1.6; }
+
+    #zoom-hint {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(0,0,0,0.7);
+      color: #888;
+      font-size: 11px;
+      padding: 4px 12px;
+      border-radius: 20px;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.3s;
+    }
+    #zoom-hint.visible { opacity: 1; }
+  </style>
+</head>
+<body>
+
+<div id="status-bar">
+  <div id="dot"></div>
+  <span id="status-text">Conectando...</span>
+  <span id="info"></span>
+  <div id="vol-wrap">
+    <button id="btn-mute" onclick="toggleMute()" style="padding:4px 8px;">🔊</button>
+    <input type="range" id="vol-slider" min="0" max="200" value="100" oninput="onVolume(this.value)">
+    <span id="vol-label">100%</span>
+  </div>
+  <button onclick="toggleFullscreen()">⛶ Tela cheia</button>
+</div>
+
+<div id="waiting">
+  <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#555" stroke-width="2">
+    <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/>
+  </svg>
+  <p>Aguardando vídeo...</p>
+  <small id="detail">Conectando ao servidor</small>
+</div>
+
+<canvas id="canvas"></canvas>
+<div id="zoom-hint"></div>
+
+<div id="no-support">
+  <h2>Browser não suportado</h2>
+  <p>Esta ferramenta requer a API <strong>WebCodecs</strong>.<br>
+  Use <strong>Chrome 94+</strong>, Edge 94+ ou Opera 80+.<br><br>
+  Firefox e Safari ainda não suportam WebCodecs completo.</p>
+</div>
+
+<script>
+'use strict';
+
+const canvas    = document.getElementById('canvas');
+const ctx2d     = canvas.getContext('2d');
+const dot       = document.getElementById('dot');
+const statusEl  = document.getElementById('status-text');
+const infoEl    = document.getElementById('info');
+const waiting   = document.getElementById('waiting');
+const detail    = document.getElementById('detail');
+const statusBar = document.getElementById('status-bar');
+const zoomHint  = document.getElementById('zoom-hint');
+
+function setStatus(text, state, info = '') {
+  statusEl.textContent = text;
+  dot.className = state;
+  infoEl.textContent = info;
+}
+
+// ── Status bar auto-hide (shows on any mouse movement, like YouTube) ─────────
+let hideTimer;
+function showBar() {
+  statusBar.classList.remove('hidden');
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(() => {
+    if (!statusBar.matches(':hover')) statusBar.classList.add('hidden');
+  }, 3000);
+}
+// Keep visible while hovering
+statusBar.addEventListener('mouseenter', () => clearTimeout(hideTimer));
+statusBar.addEventListener('mouseleave', () => {
+  hideTimer = setTimeout(() => statusBar.classList.add('hidden'), 1500);
+});
+
+// ── WebCodecs check ──────────────────────────────────────────────────────────
+if (!window.VideoDecoder) {
+  waiting.style.display = 'none';
+  document.getElementById('no-support').style.display = 'block';
+  setStatus('Browser não suportado', 'fail');
+  throw new Error('WebCodecs not available');
+}
+
+// ── Canvas scaling & zoom ────────────────────────────────────────────────────
+let userZoom  = 1;
+let zoomHintTimer;
+
+function fitCanvas() {
+  if (!canvas.width || !canvas.height) return;
+  const sx = window.innerWidth  / canvas.width;
+  const sy = window.innerHeight / canvas.height;
+  canvas._baseScale = Math.min(sx, sy);
+  applyTransform();
+}
+
+function applyTransform() {
+  const scale = (canvas._baseScale || 1) * userZoom;
+  canvas.style.transform = `translate(-50%, -50%) scale(${scale})`;
+}
+
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+  userZoom = Math.max(0.2, Math.min(userZoom * factor, 10));
+  applyTransform();
+  showZoomHint();
+}, { passive: false });
+
+canvas.addEventListener('dblclick', () => {
+  userZoom = 1;
+  applyTransform();
+  showZoomHint();
+});
+
+function showZoomHint() {
+  const pct = Math.round((canvas._baseScale || 1) * userZoom * 100);
+  zoomHint.textContent = `${pct}%  (duplo clique para resetar)`;
+  zoomHint.classList.add('visible');
+  clearTimeout(zoomHintTimer);
+  zoomHintTimer = setTimeout(() => zoomHint.classList.remove('visible'), 1500);
+}
+
+window.addEventListener('resize', fitCanvas);
+
+// ── Audio — Web Audio API with raw PCM s16le stereo 44100Hz ─────────────────
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
+let nextPlayTime = 0;
+let muted = false;
+const gainNode = audioCtx.createGain();
+gainNode.connect(audioCtx.destination);
+
+// Resume AudioContext on any interaction (browser autoplay policy)
+function ensureAudio() { if (audioCtx.state === 'suspended') audioCtx.resume(); }
+document.addEventListener('click',      ensureAudio);
+document.addEventListener('keydown',    ensureAudio);
+document.addEventListener('mousemove',  ensureAudio, { passive: true });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) ensureAudio(); });
+
+function onVolume(val) {
+  if (muted) { muted = false; document.getElementById('btn-mute').textContent = '🔊'; }
+  gainNode.gain.value = val / 100;
+  document.getElementById('vol-label').textContent = val + '%';
+}
+
+function toggleMute() {
+  muted = !muted;
+  const btn = document.getElementById('btn-mute');
+  const slider = document.getElementById('vol-slider');
+  if (muted) {
+    gainNode.gain.value = 0;
+    btn.textContent = '🔇';
+  } else {
+    gainNode.gain.value = slider.value / 100;
+    btn.textContent = '🔊';
+  }
+}
+
+function handleAudio(payload) {
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+
+  const CHANNELS = 2, RATE = 44100;
+  const samples = payload.byteLength / (CHANNELS * 2);
+  if (samples < 1) return;
+
+  const buffer = audioCtx.createBuffer(CHANNELS, samples, RATE);
+  const view   = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+
+  for (let ch = 0; ch < CHANNELS; ch++) {
+    const data = buffer.getChannelData(ch);
+    for (let i = 0; i < samples; i++) {
+      data[i] = view.getInt16((i * CHANNELS + ch) * 2, true) / 32768;
+    }
+  }
+
+  const src = audioCtx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(gainNode);
+
+  const now   = audioCtx.currentTime;
+  const start = Math.max(now + 0.04, nextPlayTime);
+  // Don't buffer more than 500ms ahead (tab was backgrounded, etc.)
+  const clamped = start > now + 0.5 ? now + 0.05 : start;
+  src.start(clamped);
+  nextPlayTime = clamped + buffer.duration;
+}
+
+// ── WebSocket ────────────────────────────────────────────────────────────────
+const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+const ws = new WebSocket(`${proto}//${location.host}/stream`);
+ws.binaryType = 'arraybuffer';
+
+detail.textContent = 'Conectando WebSocket...';
+
+ws.onopen  = () => { detail.textContent = 'Aguardando frames H264...'; };
+ws.onclose = () => {
+  setStatus('Servidor desconectado — recarregue a página', 'fail');
+  statusBar.classList.remove('hidden');
+};
+ws.onerror = (e) => {
+  console.error('[ws] error', e);
+  setStatus('Erro de conexão', 'fail');
+};
+
+// ── H264 / WebCodecs ─────────────────────────────────────────────────────────
+let decoder = null;
+let sps = null;
+let pps = null;
+let pts = 0;
+let frames = 0;
+let startMs = 0;
+const FRAME_US = Math.round(1_000_000 / 30);
+
+function buildAVCC(s, p) {
+  const buf = new Uint8Array(11 + s.length + p.length);
+  let i = 0;
+  buf[i++] = 1;
+  buf[i++] = s[1];
+  buf[i++] = s[2];
+  buf[i++] = s[3];
+  buf[i++] = 0xFF;
+  buf[i++] = 0xE1;
+  buf[i++] = s.length >> 8;
+  buf[i++] = s.length & 0xFF;
+  buf.set(s, i); i += s.length;
+  buf[i++] = 1;
+  buf[i++] = p.length >> 8;
+  buf[i++] = p.length & 0xFF;
+  buf.set(p, i);
+  return buf;
+}
+
+function toAVCC(nal) {
+  const out = new Uint8Array(4 + nal.length);
+  new DataView(out.buffer).setUint32(0, nal.length);
+  out.set(nal, 4);
+  return out;
+}
+
+function initDecoder() {
+  const h = n => n.toString(16).padStart(2, '0');
+  const codec = `avc1.${h(sps[1])}${h(sps[2])}${h(sps[3])}`;
+  console.log('[wc] configuring decoder:', codec);
+
+  decoder = new VideoDecoder({
+    output(frame) {
+      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+        canvas.width  = frame.displayWidth;
+        canvas.height = frame.displayHeight;
+        fitCanvas();
+      }
+      ctx2d.drawImage(frame, 0, 0);
+      frame.close();
+
+      frames++;
+      if (frames === 1) {
+        waiting.style.display = 'none';
+        canvas.style.display  = 'block';
+        startMs = performance.now();
+        setStatus('Ao vivo', 'ok', '');
+        showBar();
+      }
+      if (frames % 150 === 0) {
+        const elapsed = (performance.now() - startMs) / 1000;
+        infoEl.textContent = `${(frames / elapsed).toFixed(1)} fps`;
+      }
+    },
+    error(e) {
+      console.error('[wc] decoder error:', e.message);
+      decoder = null;
+    }
+  });
+
+  decoder.configure({
+    codec,
+    description: buildAVCC(sps, pps),
+    optimizeForLatency: true,
+  });
+  console.log('[wc] decoder ready');
+}
+
+function handleVideoNAL(nal) {
+  if (nal.length === 0) return;
+  const nalType = nal[0] & 0x1F;
+
+  if (nalType === 7) { sps = nal; detail.textContent = 'SPS recebido'; return; }
+  if (nalType === 8) { pps = nal; detail.textContent = 'PPS recebido'; return; }
+  if (nalType === 6) return; // SEI
+
+  if (!decoder && sps && pps) {
+    try {
+      initDecoder();
+    } catch (e) {
+      console.error('[wc] init failed:', e);
+      setStatus('Erro ao inicializar decoder', 'fail');
+      return;
+    }
+  }
+
+  if (!decoder) return;
+  if (nalType !== 5 && nalType !== 1) return;
+
+  try {
+    decoder.decode(new EncodedVideoChunk({
+      type:      nalType === 5 ? 'key' : 'delta',
+      timestamp: pts,
+      data:      toAVCC(nal),
+    }));
+    pts += FRAME_US;
+  } catch (e) {
+    console.error('[wc] decode error:', e.message, 'nal_type:', nalType, 'size:', nal.length);
+    if (nalType === 5) {
+      decoder = null;
+      try { initDecoder(); } catch {}
+    }
+  }
+}
+
+// ── Message dispatcher (byte 0 = type: 0=video, 1=audio) ────────────────────
+ws.onmessage = (event) => {
+  if (typeof event.data === 'string') return;
+  const data = new Uint8Array(event.data);
+  if (data.length < 2) return;
+
+  const msgType = data[0];
+  if (msgType === 0) {
+    handleVideoNAL(data.subarray(1));
+  } else if (msgType === 1) {
+    handleAudio(data.subarray(1));
+  }
+};
+
+// ── Fullscreen ───────────────────────────────────────────────────────────────
+function toggleFullscreen() {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+  else document.exitFullscreen();
+}
+
+// ── Mouse activity: show status bar + manage cursor hide ─────────────────────
+let cursorTimer;
+document.addEventListener('mousemove', () => {
+  document.body.style.cursor = '';
+  showBar();
+  clearTimeout(cursorTimer);
+  cursorTimer = setTimeout(() => {
+    if (frames > 0) document.body.style.cursor = 'none';
+  }, 2000);
+});
+</script>
+</body>
+</html>
