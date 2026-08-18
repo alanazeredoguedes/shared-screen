@@ -18,6 +18,10 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func init() {
+	log.SetFlags(log.Ltime | log.Lmicroseconds)
+}
+
 //go:embed viewer.html
 var viewerHTML []byte
 
@@ -145,6 +149,13 @@ func main() {
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Write(viewerHTML)
+	})
+
+	http.HandleFunc("/debug", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		state := audioDebugState()
+		log.Println("[debug] dump solicitado via /debug")
+		fmt.Fprint(w, state)
 	})
 
 	http.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
@@ -362,9 +373,40 @@ func sinkIndexMap() map[string]string {
 	return m
 }
 
+func audioDebugState() string {
+	var b strings.Builder
+
+	sinksRaw, _ := exec.Command("pactl", "list", "short", "sinks").Output()
+	b.WriteString("=== SINKS ===\n")
+	b.WriteString(string(sinksRaw))
+
+	b.WriteString("\n=== DEFAULT SINK ===\n")
+	def, _ := exec.Command("pactl", "get-default-sink").Output()
+	b.WriteString(strings.TrimSpace(string(def)) + "\n")
+
+	b.WriteString("\n=== HARDWARE SINK (detectado) ===\n")
+	b.WriteString(findHardwareSink() + "\n")
+
+	b.WriteString("\n=== AUDIO CAPTURE SOURCE ===\n")
+	b.WriteString(audioMonitorSource() + "\n")
+
+	b.WriteString("\n=== SINK-INPUTS (pactl short) ===\n")
+	inputsShort, _ := exec.Command("pactl", "list", "short", "sink-inputs").Output()
+	b.WriteString(string(inputsShort))
+
+	b.WriteString("\n=== SINK-INPUTS (detalhado) ===\n")
+	cmd := exec.Command("pactl", "list", "sink-inputs")
+	cmd.Env = append(os.Environ(), "LANG=C", "LC_ALL=C")
+	inputsLong, _ := cmd.Output()
+	b.WriteString(string(inputsLong))
+
+	return b.String()
+}
+
 func routeSinkInputs() {
 	hwSink := findHardwareSink()
 	if hwSink == "" {
+		log.Println("[audio] WARN: nenhum hardware sink encontrado")
 		return
 	}
 
@@ -377,33 +419,57 @@ func routeSinkInputs() {
 		}
 	}
 
+	if !captureExists {
+		log.Println("[audio] WARN: ScreenShareCapture não existe — rode ./start.sh")
+	}
+
+	log.Printf("[audio] hwSink=%s  captureExists=%v  sinks=%v\n", hwSink, captureExists, idxMap)
+
 	// Force C locale so pactl outputs English headers regardless of system language.
 	cmd := exec.Command("pactl", "list", "sink-inputs")
 	cmd.Env = append(os.Environ(), "LANG=C", "LC_ALL=C")
 	out, err := cmd.Output()
 	if err != nil {
+		log.Printf("[audio] ERRO pactl list sink-inputs: %v\n", err)
 		return
 	}
 
-	var inputID, currentIdx string
+	var inputID, currentIdx, appName string
 	var isDiscord, hasAppIdent bool
 
 	flush := func() {
-		if inputID == "" || !hasAppIdent {
+		if inputID == "" {
 			return
 		}
 		currentName := idxMap[currentIdx]
-		if isDiscord {
-			if currentName != hwSink {
-				if err := exec.Command("pactl", "move-sink-input", inputID, hwSink).Run(); err == nil {
-					log.Printf("[audio] Discord → %s (não capturado)\n", hwSink)
+		tag := "ignorado (sem app identity)"
+		if hasAppIdent {
+			if isDiscord {
+				if currentName != hwSink {
+					if err := exec.Command("pactl", "move-sink-input", inputID, hwSink).Run(); err == nil {
+						tag = fmt.Sprintf("MOVIDO → %s (hardware, não capturado)", hwSink)
+					} else {
+						tag = fmt.Sprintf("ERRO ao mover Discord: %v", err)
+					}
+				} else {
+					tag = "Discord já no hardware ✓"
 				}
-			}
-		} else if captureExists && currentName != "ScreenShareCapture" {
-			if err := exec.Command("pactl", "move-sink-input", inputID, "ScreenShareCapture").Run(); err == nil {
-				log.Printf("[audio] App → ScreenShareCapture\n")
+			} else if captureExists {
+				if currentName != "ScreenShareCapture" {
+					if err := exec.Command("pactl", "move-sink-input", inputID, "ScreenShareCapture").Run(); err == nil {
+						tag = "MOVIDO → ScreenShareCapture (será capturado)"
+					} else {
+						tag = fmt.Sprintf("ERRO ao mover app: %v", err)
+					}
+				} else {
+					tag = "já em ScreenShareCapture ✓"
+				}
+			} else {
+				tag = fmt.Sprintf("em %s (sem ScreenShareCapture)", currentName)
 			}
 		}
+		log.Printf("[audio]   sink-input #%s  app=%q  discord=%v  sink=%s  → %s\n",
+			inputID, appName, isDiscord, currentName, tag)
 	}
 
 	for _, line := range strings.Split(string(out), "\n") {
@@ -412,13 +478,20 @@ func routeSinkInputs() {
 		case strings.HasPrefix(t, "Sink Input #"):
 			flush()
 			inputID = strings.TrimPrefix(t, "Sink Input #")
-			currentIdx, isDiscord, hasAppIdent = "", false, false
+			currentIdx, appName, isDiscord, hasAppIdent = "", "", false, false
 		case strings.HasPrefix(t, "Sink:"):
 			if parts := strings.Fields(t); len(parts) >= 2 {
 				currentIdx = parts[1]
 			}
 		default:
-			if strings.Contains(t, "application.name") || strings.Contains(t, "application.process.binary") {
+			if strings.Contains(t, "application.name =") {
+				hasAppIdent = true
+				parts := strings.SplitN(t, "=", 2)
+				if len(parts) == 2 {
+					appName = strings.Trim(strings.TrimSpace(parts[1]), "\"")
+				}
+			}
+			if strings.Contains(t, "application.process.binary") {
 				hasAppIdent = true
 			}
 			if isDiscordProperty(t) {
